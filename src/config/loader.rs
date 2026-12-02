@@ -1,9 +1,10 @@
 use std::path::PathBuf;
 
-use anyhow::Context;
+use anyhow::{anyhow, Context};
 
 use super::{file::{read_config_file, validate_config_path, ConfigFile}, parse_config_file, Config};
 use super::cron::load_crontab_tasks;
+use super::validation::{validate_config, ValidationResult};
 
 /// Holds the config file path and runtime flags needed to (re)load the configuration.
 /// Used by the CLI commands and the scheduler's hot-reload (SIGHUP) path.
@@ -39,5 +40,29 @@ impl ConfigLoader {
     pub fn load(&self) -> anyhow::Result<Config> {
         let config_file = self.load_file()?;
         parse_config_file(&config_file)
+    }
+
+    /// Runs the same checks as `validate` plus a full parse (what the daemon does on reload).
+    /// Errors and warnings are printed to stderr; returns Err if the config is not usable.
+    pub fn check(&self) -> anyhow::Result<()> {
+        let config_file = self.load_file()?;
+        let results = validate_config(&config_file);
+
+        let mut errors = 0;
+        for msg in &results {
+            match msg {
+                ValidationResult::Error(m) => {
+                    errors += 1;
+                    eprintln!("error: {}", m);
+                }
+                ValidationResult::Warning(m) => eprintln!("warning: {}", m),
+            }
+        }
+        if errors > 0 {
+            return Err(anyhow!("Config file has {} error(s)", errors));
+        }
+
+        parse_config_file(&config_file).map_err(|e| anyhow!("Config file is invalid: {}", e))?;
+        Ok(())
     }
 }

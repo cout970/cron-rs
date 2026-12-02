@@ -1,7 +1,5 @@
 use crate::config::loader::ConfigLoader;
 use crate::config::logging::{LogOutput, LoggingConfig};
-use crate::config::parse_config_file;
-use crate::config::validation::{validate_config, ValidationResult};
 use crate::pid_file::{process_name, read_pid, send_sighup};
 use crate::scheduler::{RELOAD_FAILED_MSG, RELOAD_OK_MSG};
 use anyhow::anyhow;
@@ -38,7 +36,7 @@ enum LogSource {
 /// Returns Ok(false) if the daemon reported a reload failure.
 pub fn cmd_reload(pid: u32, loader: &ConfigLoader, opts: &ReloadOptions) -> anyhow::Result<bool> {
     println!("Validating config file: {}", loader.path.display());
-    match validate(loader) {
+    match loader.check() {
         Ok(()) => println!("Config file is valid"),
         Err(e) if opts.force => {
             eprintln!("{}", e);
@@ -90,29 +88,6 @@ pub fn cmd_reload(pid: u32, loader: &ConfigLoader, opts: &ReloadOptions) -> anyh
     println!("---");
 
     Ok(!lines.iter().any(|l| l.contains(RELOAD_FAILED_MSG)))
-}
-
-/// Runs the same checks as `validate` plus a full parse (what the daemon does on reload).
-fn validate(loader: &ConfigLoader) -> anyhow::Result<()> {
-    let config_file = loader.load_file()?;
-    let results = validate_config(&config_file);
-
-    let mut errors = 0;
-    for msg in &results {
-        match msg {
-            ValidationResult::Error(m) => {
-                errors += 1;
-                eprintln!("error: {}", m);
-            }
-            ValidationResult::Warning(m) => eprintln!("warning: {}", m),
-        }
-    }
-    if errors > 0 {
-        return Err(anyhow!("Config file has {} error(s)", errors));
-    }
-
-    parse_config_file(&config_file).map_err(|e| anyhow!("Config file is invalid: {}", e))?;
-    Ok(())
 }
 
 fn log_source(logging: &LoggingConfig) -> anyhow::Result<LogSource> {

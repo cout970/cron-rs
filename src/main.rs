@@ -4,12 +4,13 @@ mod config;
 mod logging;
 mod schedule_display;
 mod scheduler;
-mod supervisor;
 mod sqlite_logger;
+mod supervisor;
 mod task_executor;
 mod watchdog;
 
 mod alerts;
+mod edit;
 mod pid_file;
 mod reload;
 
@@ -30,6 +31,7 @@ use crate::utils::format_duration;
 use anyhow::anyhow;
 use clap::{Parser, Subcommand};
 use config::validation::{validate_config, ValidationResult};
+use edit::{default_editor, edit_config, EditOutcome};
 use log::{debug, error, info, warn, LevelFilter};
 use std::io::{stdout, Write};
 use std::path::PathBuf;
@@ -68,6 +70,12 @@ enum ArgCmd {
         /// Send the reload signal even if the config file has errors
         #[arg(long)]
         force: bool,
+    },
+    /// Open the config file in $VISUAL/$EDITOR and validate it before saving (like `crontab -e`)
+    Edit {
+        /// Don't reload the running scheduler after saving
+        #[arg(long)]
+        no_reload: bool,
     },
     /// Validate the config file
     Validate {
@@ -140,6 +148,29 @@ fn main() -> anyhow::Result<()> {
                 std::process::exit(1);
             }
         }
+        ArgCmd::Edit { no_reload } => {
+            let path = args
+                .config
+                .unwrap_or_else(|| get_config_path(None).unwrap_or_else(|_| default_user_config_path()));
+            let mut stdin = std::io::stdin().lock();
+            match edit_config(&path, cron_compat, &default_editor(), &mut stdin)? {
+                EditOutcome::Saved { valid } => {
+                    println!("Saved {}", path.display());
+                    if !no_reload && !reload_after_edit(&path, valid, cron_compat, &args.pid_file)? {
+                        std::process::exit(1);
+                    }
+                }
+                EditOutcome::Unchanged => println!("No changes made to {}", path.display()),
+                EditOutcome::Discarded => {
+                    println!("Changes discarded");
+                    std::process::exit(1);
+                }
+                EditOutcome::Aborted => {
+                    println!("Aborted");
+                    std::process::exit(1);
+                }
+            }
+        }
         ArgCmd::Validate { path } => {
             let path = path.map(Ok).unwrap_or_else(|| get_config_path(args.config))?;
             let loader = ConfigLoader::new(path, cron_compat);
@@ -170,6 +201,42 @@ fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+/// Reloads the running scheduler after `edit` saved `path`, if the scheduler uses that file.
+/// Returns Ok(false) if the reload failed.
+fn reload_after_edit(path: &PathBuf, valid: bool, cron_compat: bool, pid_file: &PathBuf) -> anyhow::Result<bool> {
+    let pid = match pid_file::read_pid(pid_file) {
+        Ok(pid) if pid_file::is_cron_rs_process(pid) => pid,
+        _ => return Ok(true), // No scheduler running, nothing to reload
+    };
+
+    let loader = daemon_config_loader(pid, None, cron_compat)?;
+    let same_file = match (std::fs::canonicalize(path), std::fs::canonicalize(&loader.path)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    if !same_file {
+        println!(
+            "The running scheduler (PID {}) uses {}, not reloading",
+            pid,
+            loader.path.display()
+        );
+        return Ok(true);
+    }
+    if !valid {
+        eprintln!("Not reloading the running scheduler because the config is invalid");
+        return Ok(false);
+    }
+
+    let opts = ReloadOptions { wait: 2, force: false };
+    match reload::cmd_reload(pid, &loader, &opts) {
+        Ok(ok) => Ok(ok),
+        Err(e) => {
+            eprintln!("Config saved, but reloading the scheduler failed: {:#}", e);
+            Ok(false)
+        }
+    }
 }
 
 fn cmd_run(loader: ConfigLoader, pid_file: &PathBuf) -> anyhow::Result<()> {
@@ -351,6 +418,17 @@ fn print_config_file(contents: &[u8], path: &Option<PathBuf>) -> anyhow::Result<
     Ok(())
 }
 
+/// $XDG_CONFIG_HOME/cron-rs/config.yml, or ~/.config/cron-rs/config.yml
+fn default_user_config_path() -> PathBuf {
+    if let Ok(dir) = std::env::var("XDG_CONFIG_HOME") {
+        PathBuf::from(format!("{}/cron-rs/config.yml", dir))
+    } else if let Ok(dir) = std::env::var("HOME") {
+        PathBuf::from(format!("{}/.config/cron-rs/config.yml", dir))
+    } else {
+        PathBuf::from("./config.yml")
+    }
+}
+
 fn get_config_path(mut config_path: Option<PathBuf>) -> anyhow::Result<PathBuf> {
     if config_path.is_none() {
         if std::fs::exists("./config.yml")? {
@@ -359,16 +437,9 @@ fn get_config_path(mut config_path: Option<PathBuf>) -> anyhow::Result<PathBuf> 
     }
 
     if config_path.is_none() {
-        let config_location = if let Ok(dir) = std::env::var("XDG_CONFIG_HOME") {
-            format!("{}/cron-rs/config.yml", dir)
-        } else if let Ok(dir) = std::env::var("HOME") {
-            format!("{}/.config/cron-rs/config.yml", dir)
-        } else {
-            "./config.yml".to_string()
-        };
-
+        let config_location = default_user_config_path();
         if std::fs::exists(&config_location)? {
-            config_path = Some(PathBuf::from(&config_location));
+            config_path = Some(config_location);
         }
     }
 
@@ -383,15 +454,13 @@ fn get_config_path(mut config_path: Option<PathBuf>) -> anyhow::Result<PathBuf> 
 /// An explicit `--config` wins; otherwise the daemon's own command line (/proc/<pid>/cmdline)
 /// is inspected so we validate the same file it will reload.
 fn daemon_config_loader(pid: u32, cli_config: Option<PathBuf>, cli_cron_compat: bool) -> anyhow::Result<ConfigLoader> {
-    let daemon_args = std::fs::read(format!("/proc/{}/cmdline", pid))
-        .ok()
-        .and_then(|raw| {
-            let argv = raw
-                .split(|&b| b == 0)
-                .filter(|a| !a.is_empty())
-                .map(|a| String::from_utf8_lossy(a).to_string());
-            Args::try_parse_from(argv).ok()
-        });
+    let daemon_args = std::fs::read(format!("/proc/{}/cmdline", pid)).ok().and_then(|raw| {
+        let argv = raw
+            .split(|&b| b == 0)
+            .filter(|a| !a.is_empty())
+            .map(|a| String::from_utf8_lossy(a).to_string());
+        Args::try_parse_from(argv).ok()
+    });
 
     let daemon_cron_compat = daemon_args.as_ref().is_some_and(|a| a.cron_compat);
     let daemon_config = daemon_args.and_then(|a| a.config).map(|path| {
